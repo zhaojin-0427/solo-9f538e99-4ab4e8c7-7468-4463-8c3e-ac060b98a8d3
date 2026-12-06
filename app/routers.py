@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 from . import services
 from .database import get_session
 from .models import SOURCE_PAYER, ExchangeOrder, PaymentReport, PaymentSlip
+from .scheduling import KIND_SLIP, KIND_STOP, request_queue
 from .schemas import (
     EventOut,
     OrderOut,
@@ -98,7 +99,10 @@ def register(payload: RegisterIn, session: Session = Depends(get_session)):
     summary="付钞员领取本单唯一付钞条（已止兑的单拒绝领条）",
 )
 def issue_slip(order_no: str, session: Session = Depends(get_session)):
-    slip = services.issue_slip(session, order_no)
+    # 进程内顺序闸：同单若有止兑请求在队，先让止兑办理，本请求随后按
+    # 原规则（已受理止兑则 409 stop_accepted，否则正常发条）处理。
+    with request_queue.gate(KIND_SLIP, order_no):
+        slip = services.issue_slip(session, order_no)
     return _slip_out(slip)
 
 
@@ -128,14 +132,17 @@ def report(payload: ReportIn, session: Session = Depends(get_session)):
     summary="摊主放弃办止兑：reissue=柜员点清重办 / pending=先记待核，二选一",
 )
 def stop(payload: StopIn, session: Session = Depends(get_session)):
-    stop_req, refund, replayed = services.request_stop(
-        session,
-        payload.order_no,
-        payload.handling,
-        payload.counted_paid_yuan,
-        payload.note,
-    )
-    order = services.get_order_or_404(session, payload.order_no)
+    # 止兑在顺序闸中始终可办且优先于同单排队中的领条；闸口只排开始顺序，
+    # 止兑能否受理仍由 services.request_stop 的原规则决定。
+    with request_queue.gate(KIND_STOP, payload.order_no):
+        stop_req, refund, replayed = services.request_stop(
+            session,
+            payload.order_no,
+            payload.handling,
+            payload.counted_paid_yuan,
+            payload.note,
+        )
+        order = services.get_order_or_404(session, payload.order_no)
     return StopOut(
         order_no=order.order_no,
         status=order.status,
